@@ -1,29 +1,156 @@
 import useIsMobile from '@/functions/useIsMobile';
-import useRefScrollPercentage from '@/hooks/useRefScrollPercentage';
 import { Box } from '@mui/material';
-import { motion, useAnimate, useScroll, useTransform } from 'motion/react';
+import { Fragment, KeyboardEvent, useEffect, useRef, useState } from 'react';
+import { motion, useInView, useMotionValueEvent, useScroll, useTransform } from 'motion/react';
+import PixelCurtain from '@/components/elements/PixelCurtain/PixelCurtain';
+import useNavbarTint from '@/hooks/useNavbarTint';
+import { trackEvent } from '@/lib/analytics';
+
+// Pixel-curtain background (same effect as the ProcessCube, in its own color)
+const curtainColor      = '#CFCEB7'; // --color-mustard (canvas needs a real color value)
+const curtainCoverFrom  = 'bottom' as 'top' | 'bottom';
+const curtainClearLength = 0.75;  // Screen heights of scrolling the curtain takes to clear at the end of the section
+const curtainStartOnCard = 0.35; // Where the curtain's top edge sits on the Dashboard Playground card above (0 = its top, 1 = its bottom)
+
+// Mug body colors as you scroll through the section (mustard left out so the mug never blends into the curtain)
+const mugColors = ['#F9F7F4', 
+  // '#7D4156', '#00304B', '#A5501A', '#525415', '#4C4066'
+];
+
+// Mug colors a click on the mug splashes into (the site's global colors, minus stone & ink so it never blends into the curtain or its outline)
+const mugClickColors = [
+  'var(--color-plum)', 
+  'var(--color-grape)', 
+  'var(--color-rust)', 
+  'var(--color-mustard)', 
+  'var(--color-olive)',
+  'var(--color-stone)',
+];
+
+// Swatches under the mug: cream (its original color) & every click color
+const mugSwatches = ['var(--color-cream)', ...mugClickColors];
+const colorName   = (color: string) => color.replace(/var\(--color-|\)/g, ''); // 'var(--color-plum)' -> 'plum'
+
+// Mug stage sizing: the mug & its wrapper text are laid out at mugStageHeight, then scaled down to fit shorter screens
+const mugStageHeight  = 540;  // px: the wrapper text's circle
+const swatchRowHeight = 62;   // px: swatches & their padding
+const navBarHeight    = 48;
+const fitMargin       = 16;   // px kept clear above & below
+const mobileMugScale  = 0.7;
+
+// Mug entrance: the top (rim) & bottom (body) are separate svgs, so they share one in-view trigger & the same values to move as one piece
+const mugEntrance = {
+  hidden  : { opacity: 0, x: 48, y: 100 },
+  shown   : { opacity: 1, x: 0, y: 0 },
+};
+const mugTransition = { duration: 1.25, ease: 'backInOut' } as const;
 
 const AboutMe = () => {
   const isMobile              = useIsMobile();
-  const [scope, animate]      = useAnimate();
+  const scope                 = useRef<HTMLDivElement>(null);
   const { scrollYProgress }   = useScroll({ target: scope, offset: ["start end", "end start"] })
-  const scrollPercentage      = useRefScrollPercentage(scope);
+  const mugRef                = useRef<HTMLDivElement>(null);
+  const mugInView             = useInView(mugRef);
+
+  // Scale the mug stage to fit the screen's height (never up, & capped on mobile) so the swatches always fit below it
+  const [mugScale, setMugScale] = useState(1);
+  useEffect(() => {
+    const fit = () => {
+      const fitHeight = (window.innerHeight - navBarHeight - swatchRowHeight - fitMargin * 2) / mugStageHeight;
+      setMugScale(Math.max(0.4, Math.min((isMobile) ?(mobileMugScale) :(1), fitHeight)));
+    };
+    fit();
+    window.addEventListener('resize', fit);
+    return () => window.removeEventListener('resize', fit);
+  }, [isMobile]);
+  const pinnedHeight = mugStageHeight * mugScale + swatchRowHeight; // What's actually pinned: the scaled stage & the swatches
+
+  // Click the mug: replay its entrance (re-mounts the pieces) & come back in the next swatch color
+  const [splashCount, setSplashCount] = useState(0);
+  const [mugClickColor, setMugClickColor] = useState<string | null>(null); // null = the scroll-driven mugColors
+  const splashTo = (color: string, source: 'mug' | 'swatch') => {
+    setMugClickColor(color);
+    setSplashCount((count) => count + 1);
+    trackEvent('mug_splash', { color: colorName(color), source });
+  };
+  const splash = () => {
+    const current = mugSwatches.indexOf(mugClickColor ?? mugSwatches[0]);
+    splashTo(mugSwatches[(current + 1) % mugSwatches.length], 'mug'); // Next swatch in order, wrapping back to cream
+  };
+  const splashOnKey = (event: KeyboardEvent) => {
+    if (event.key !== 'Enter' && event.key !== ' ') return;
+    event.preventDefault();
+    splash();
+  };
 
   // Mapping the scroll progress to a rotation value
   const rotate = useTransform(scrollYProgress, [0, 1], [-35, 35]);
 
+  // Curtain layer starts higher than this section: at the middle of the section above's card (the Dashboard Playground),
+  // so the pixels begin filling in behind its lower half. Measured, so it lines up at any screen size.
+  const curtainRef = useRef<HTMLDivElement>(null);
+  const [curtainLift, setCurtainLift] = useState(0);
+  useEffect(() => {
+    const section = scope.current;
+    const above   = section?.previousElementSibling as HTMLElement | null;
+    if (!section || !above) return;
+
+    const measure = () => {
+      const card = (above.lastElementChild as HTMLElement | null) ?? above;
+      const cardRect = card.getBoundingClientRect();
+      setCurtainLift(Math.max(0, section.getBoundingClientRect().top - (cardRect.top + cardRect.height * curtainStartOnCard)));
+    };
+    const observer = new ResizeObserver(measure); // Also re-measures when the dashboard's data loads & it changes size
+    observer.observe(above);
+    observer.observe(section);
+    measure();
+    return () => observer.disconnect();
+  }, []);
+
+  // Curtain: covers as its layer scrolls in, clears over the second half of this section's pinned stretch
+  const { scrollYProgress: entryProgress } = useScroll({ target: curtainRef, offset: ['start end', 'start start'] });
+  // Clear: over the section's last ~0.6 screens of pinned scrolling (fixed length, so the section's height only changes how long it holds solid)
+  const { scrollYProgress: exitProgress }  = useScroll({ target: scope, offset: [[1, 1 + curtainClearLength], [1, 1]] });
+  const curtainCover = useTransform(entryProgress, [0.05, 0.95], [0, 1]); // Starts as soon as the line enters the screen, full just as it reaches the top
+  const curtainClear = exitProgress;
+  useNavbarTint({ targetRef: curtainRef, cover: curtainCover, clear: curtainClear, color: curtainColor, coverFrom: curtainCoverFrom });
+
+  // Mug color steps through mugColors with scroll (the change itself fades via a CSS transition)
+  const [mugColorIndex, setMugColorIndex] = useState(0);
+  useMotionValueEvent(scrollYProgress, 'change', (value) => {
+    const index = Math.min(mugColors.length - 1, Math.max(0, Math.floor(((value - 0.2) / 0.6) * mugColors.length)));
+    setMugColorIndex((prev) => (prev === index) ?(prev) :(index));
+  });
+
 
   return(<>
-    <Box ref={scope} sx={{ display: 'flex', alignItems: 'center', minHeight: '1500px', gap: 'clamp(45px, 10vh, 125px)'}}>
+    {/* Tall enough to give the curtain, mug colors & text rotation room to play out (pinned for ~2 screens of scrolling) */}
+    {/* Mug aligned to the top (not centered) so it arrives with the section & stays pinned at screen center for all of it */}
+    <Box ref={scope} data-analytics-section='about_me' sx={{ position: 'relative', display: 'flex', alignItems: 'flex-start', minHeight: 'max(2000px, 150vh)', gap: 'clamp(45px, 10vh, 125px)'}}>
+
+      {/* Pixel curtain background: a full-screen layer that sticks while the section scrolls.
+          Starts curtainLift px above this section, reaching up behind the Dashboard Playground (which sits above it with z-index 1) */}
+      <Box ref={curtainRef} aria-hidden='true' sx={{ position: 'absolute', top: -curtainLift, left: 0, right: 0, bottom: 0, pointerEvents: 'none' }}>
+        <Box sx={{ position: 'sticky', top: 0, height: '100dvh' }}>
+          <PixelCurtain cover={curtainCover} clear={curtainClear} color={curtainColor} coverFrom={curtainCoverFrom} />
+        </Box>
+      </Box>
 
       {/* Coffee Mug W/ Splashes Container */}
-      <Box sx={{ display: 'grid', position: 'sticky', top: '50%', transform:'translateY(-50%)', overflow:'hidden'}}>
+      {/* Entrances animate transforms (x / y / rotate / scale) back to 0 from an offset, with each piece's final left/bottom
+          kept as a static style. Transforms run on the GPU; animating left/bottom (the old way) re-laid out the page every frame.
+          The mug container is 318px wide, so left: '10%' is ~32px (an 80px start = x offset of 48px). */}
+      {/* Pinned centered below the NavBar via top (half its height above center) instead of a translateY(-50%), which would also shift it
+          up out of its section before it pins & behind the Dashboard Playground above */}
+      <Box sx={{ display: 'grid', position: 'sticky', top: `calc(50% + ${navBarHeight / 2}px - ${pinnedHeight / 2}px)`, width: '100vw', gridTemplateColumns: 'minmax(0, 1fr)', overflow:'hidden'}}>
 
-        <Box sx={{ display: 'grid', width: '100vw', overflow: 'hidden'}}>
+        {/* Mug stage: scaled from the top, with the space it leaves pulled back up so the swatches sit right under it.
+            Laid out wider by the same factor (& re-centered) so once scaled it still spans the screen & the splashes aren't clipped */}
+        <Box sx={{ display: 'grid', width: `calc(100vw / ${mugScale})`, marginLeft: `calc(50vw - 50vw / ${mugScale})`, overflow: 'hidden', transform: `scale(${mugScale})`, transformOrigin: 'top center', marginBottom: `${-mugStageHeight * (1 - mugScale)}px` }}>
 
           {/* Wrapper Text */}
-          <Box sx={{ gridColumn: 1, gridRow: '1 / 3', height: '540px', transform: (isMobile) ? ('scale(0.70)') : ('none') }}>
-            <motion.div style={{ display: 'grid', height: '100%', rotate: rotate }} >
+          <Box sx={{ gridColumn: 1, gridRow: '1 / 3', height: `${mugStageHeight}px` }}>
+            <motion.div style={{ display: 'grid', height: '100%', rotate: rotate, willChange: 'transform' }} >
 
               {/* Top Text */}
               <svg width="351" height="134" viewBox="0 0 351 134" fill="none" xmlns="http://www.w3.org/2000/svg" style={{ margin: '0 auto auto' }}>
@@ -59,16 +186,31 @@ const AboutMe = () => {
 
 
           {/* Coffee Mug Container */}
-          <Box sx={{ gridArea: '2 / 1', position: 'relative', bottom: '0', display: 'grid', margin: '0 auto', transform: `rotate(-45deg) translate(20%, -20%) ${isMobile ?('scale(0.7)') :('')}` }}>
+          <Box
+            ref         = {mugRef}
+            role        = 'button'
+            tabIndex    = {0}
+            aria-label  = 'Splash the coffee mug'
+            onClick     = {splash}
+            onKeyDown   = {splashOnKey}
+            sx={{
+              '& svg [fill="#F9F7F4"]': { fill: mugClickColor ?? mugColors[mugColorIndex], transition: 'fill 0.6s ease' },
+              cursor: 'pointer', WebkitTapHighlightColor: 'transparent', outline: 'none',
+              '&:focus-visible': { outline: '3px dashed #242424', outlineOffset: '12px', borderRadius: '12px' },
+              gridArea: '2 / 1', position: 'relative', bottom: '0', display: 'grid', margin: '0 auto', transform: 'rotate(-45deg) translate(20%, -20%)' 
+            }}
+          >
+            <Fragment key={splashCount}>{/* Re-mounting replays every piece's entrance */}
 
             {/* Coffee Mug - Top */}
             <motion.svg 
               width="318" height="29" viewBox="0 0 318 29" fill="none" xmlns="http://www.w3.org/2000/svg"
               // Hate the bottom -1px, but cant seem to find a way around the svg issue...
-              whileInView={{ opacity: 1, left: '10%', bottom: '-1px' }}
-              initial={{ opacity: 0, left: '80px', bottom: '-100px' }}
-              transition={{ duration: 1.25, ease: 'backInOut' }}
-              style={{ opacity: 0, gridColumn:1, gridRow:1, position: 'relative', marginTop:'auto'}}
+              variants={mugEntrance}
+              initial='hidden'
+              animate={mugInView ?('shown') :('hidden')}
+              transition={mugTransition}
+              style={{ gridColumn:1, gridRow:1, position: 'relative', marginTop:'auto', left: '10%', bottom: '-1px', willChange: 'transform' }}
             >
               <g clipPath="url(#clip0_289_36)">
                 <path d="M216.912 44.306C226.378 39.0621 226.577 26.3908 217.649 20.6058C209.27 15.1762 195.314 11.1857 178.24 8.67413C160.995 6.13746 139.945 5.025 116.871 5.74293C96.0808 5.74765 74.0506 7.63284 55.2935 10.6052C36.7697 13.5406 20.6647 17.6492 12.3084 22.4493C4.78961 26.7682 4.54984 36.8059 11.3455 41.7618C18.255 46.8008 30.9659 51.1478 48.1193 54.2819C65.4953 57.4567 88.083 59.498 115.303 59.498C140.758 59.498 162.282 57.8048 179.306 55.0948C196.201 52.4054 209.063 48.6543 216.912 44.306Z" fill="#F9F7F4" stroke="#262215" strokeWidth="10" />
@@ -85,10 +227,10 @@ const AboutMe = () => {
             {/* Coffee Splash Drips */}
             <motion.svg 
               width="292" height="67" viewBox="0 0 292 67" fill="none" xmlns="http://www.w3.org/2000/svg"
-              whileInView={{ opacity: 1, left: '10px', bottom: '-20px', transform: 'scale(1)' }}
-              initial={{ opacity: 0, left: '0', bottom: '-150px', transform: 'scale(0.65)', filter: 'drop-shadow(3px 4px 6px rgba(0, 0, 0, .25))' }}
+              whileInView={{ opacity: 1, x: 0, y: 0, scale: 1 }}
+              initial={{ opacity: 0, x: -10, y: 130, scale: 0.65 }}
               transition={{ duration: 2.5, ease: 'anticipate', delay: 0 }}
-              style={{ opacity: 0, position: 'relative', gridArea: '1 / 1', transformOrigin: 'right' }}
+              style={{ position: 'relative', gridArea: '1 / 1', transformOrigin: 'right', left: '10px', bottom: '-20px', filter: 'drop-shadow(3px 4px 6px rgba(0, 0, 0, .25))', willChange: 'transform' }}
             >
               <path d="M264.85 10.1731C264.674 9.99736 264.424 9.98368 264.192 9.91837C263.608 9.75349 263.148 9.44498 262.509 9.48149C261.704 9.52752 260.772 9.82025 260.07 10.2053C259.16 10.7045 258.209 11.1791 257.347 11.7594C255.335 13.1149 253.616 14.7561 252.6 16.9891C251.645 19.0854 251.106 21.2951 250.926 23.5907C250.804 25.1425 251.775 26.721 253.327 27.1196C254.154 27.3321 254.931 27.2171 255.764 27.126C256.768 27.0162 257.775 26.9403 258.78 26.8294C260.576 26.6311 262.695 26.4256 264.395 27.1905C265.099 27.5069 265.694 27.8602 266.464 27.9917C267.133 28.1062 267.853 28.3459 268.532 28.1868C270.445 27.7383 271.72 25.7825 272.732 24.2548C273.314 23.3756 273.927 22.4509 274.203 21.4272C274.507 20.3029 274.582 19.1328 274.468 17.9757C274.219 15.4465 273.061 13.1727 270.773 11.9432C269.666 11.3486 268.633 10.8559 267.339 10.9469C265.532 11.0739 263.927 12.2667 262.511 13.2941C260.891 14.4693 259.276 15.5837 257.965 17.1148C257.409 17.7635 256.829 18.5241 256.718 19.3992C256.614 20.223 257.024 21.0269 257.647 21.5513C259.232 22.8862 261.774 22.7102 263.683 22.4509C264.884 22.2877 265.971 22.0142 267.059 21.4675C268.059 20.9644 269.088 20.3298 269.654 19.3299C270.148 18.4579 270.712 16.4916 269.357 16.046C268.73 15.8396 268.069 16.2953 267.584 16.6409C266.819 17.1859 266.178 17.9312 265.778 18.785C265.618 19.1276 265.344 19.7751 265.708 20.094C266.148 20.4802 266.812 19.9332 267.06 19.5797C267.375 19.1303 267.511 18.4997 267.357 17.9676C267.109 17.1108 266.323 17.2643 265.633 17.2825" stroke="#262215" strokeWidth="10" strokeLinecap="round" />
               <path d="M257.886 10.8455C257.121 11.3723 256.496 12.367 256.907 13.1998V13.1998C258.167 15.7554 262.489 13.6745 265.113 14.7837C265.187 14.8147 265.258 14.8449 265.328 14.8744C267.953 15.9895 267.977 12.3545 265.613 10.7584C264.385 9.92898 263.024 9.4764 262.023 9.46573C260.784 9.45252 259.014 10.0683 257.886 10.8455Z" fill="#D9D9D9" />
@@ -104,10 +246,10 @@ const AboutMe = () => {
             {/* Coffee Splash Big */}
             <motion.svg 
               width="211" height="122" viewBox="0 0 211 122" fill="none" xmlns="http://www.w3.org/2000/svg"
-              whileInView={{ opacity: 1, left: '-30px', bottom: '-8px', transform: 'rotate(0deg)' }}
-              initial={{ opacity: 0, left: '35px', bottom: '-280px', transform: 'rotate(65deg)', filter: 'drop-shadow(3px 4px 6px rgba(0, 0, 0, .25))' }}
+              whileInView={{ opacity: 1, x: 0, y: 0, rotate: 0 }}
+              initial={{ opacity: 0, x: 65, y: 272, rotate: 65 }}
               transition={{ duration: 2.5, ease: 'anticipate', delay: -0.15 }}
-              style={{ opacity: 0, position: 'relative', gridArea: '1 / 1', transformOrigin: 'right' }}
+              style={{ position: 'relative', gridArea: '1 / 1', transformOrigin: 'right', left: '-30px', bottom: '-8px', filter: 'drop-shadow(3px 4px 6px rgba(0, 0, 0, .25))', willChange: 'transform' }}
             >
               <path d="M5.47632 47.3026C8.63128 43.9621 12.7217 41.6525 17.2118 40.6764L18.5465 40.3862C19.9391 40.0835 21.3534 39.8905 22.7763 39.8092L30.8121 39.3501C34.4915 39.1398 38.1824 39.2549 41.8416 39.694V39.694C45.645 40.1504 49.3985 40.955 53.0548 42.0976L54.1443 42.4381C59.3103 44.0524 64.2864 46.2212 68.9857 48.9065L96.7893 64.7943C98.6339 65.8483 100.722 66.4028 102.846 66.4028L103.412 66.4028C104.747 66.4028 106.067 66.1226 107.287 65.5803V65.5803C108.723 64.942 109.98 63.959 110.944 62.7186L111 62.6467C112.059 61.2859 112.744 59.6724 112.988 57.9658L113.091 57.2447C113.368 55.3008 113.19 53.3189 112.569 51.456L112 49.7489C111.514 48.2935 110.866 46.8979 110.066 45.5888L108.856 43.609C107.181 40.8678 105.186 38.3349 102.915 36.0633L101.399 34.5474L95.309 28.8158C94.2873 27.8542 93.3785 26.7793 92.6003 25.6119L92.519 25.4901C90.9822 23.1848 90.0032 20.5535 89.6596 17.8043V17.8043C89.4115 15.8196 89.4988 13.8073 89.9179 11.8515L90.1897 10.583C90.4815 9.22121 91.0083 7.92062 91.7465 6.73957V6.73957C92.4924 5.54607 93.4426 4.49318 94.5536 3.6291L95.6329 2.78966C96.4815 2.12961 97.4187 1.59206 98.4169 1.19277V1.19277C100.367 0.412575 102.495 0.182631 104.567 0.527992L105.992 0.765504C108.288 1.14815 110.476 2.0136 112.413 3.30467V3.30467C113.145 3.79278 113.837 4.33883 114.482 4.93759L116.603 6.9077C118.718 8.87111 120.514 11.151 121.929 13.6659V13.6659C123.192 15.9107 124.137 18.3197 124.738 20.8242L125.524 24.1004C126.19 26.8728 126.626 29.6952 126.829 32.5391L127.422 40.8287L128.108 44.7195C128.545 47.1975 129.339 49.5991 130.464 51.8498L131.718 54.3567C132.141 55.2032 132.698 55.9759 133.367 56.6451L134.977 58.2552C135.598 58.8756 136.439 59.2241 137.316 59.2241L138.175 59.2241C138.745 59.2241 139.277 58.9394 139.593 58.4653V58.4653C139.843 58.0893 140.233 57.8283 140.676 57.7397L141.266 57.6217C141.892 57.4964 142.542 57.5641 143.129 57.8156L144.166 58.2602C144.96 58.6006 145.682 59.0893 146.293 59.7002L147.877 61.284C148.893 62.3001 149.787 63.4316 150.54 64.6554L151.501 66.2171C152.496 67.8336 153.624 69.3641 154.874 70.7925L155.497 71.5045C158.007 74.3732 160.869 76.9139 164.015 79.0664L164.142 79.1536C166.576 80.8191 169.163 82.2494 171.868 83.4254L175.846 85.1552C177.361 85.8135 178.923 86.3551 180.519 86.7753L183.211 87.4837C185.479 88.0806 187.61 89.111 189.487 90.5182L189.658 90.6464C191.227 91.8235 192.58 93.2642 193.656 94.9044V94.9044C201.05 106.17 192.968 121.14 179.493 121.14L147.612 121.14L118.372 121.14C114.246 121.14 110.131 120.719 106.091 119.883V119.883C101.483 118.93 97.0018 117.443 92.7379 115.453L85.6955 112.167L82.8893 110.516C79.7478 108.668 77.2339 105.919 75.6737 102.625V102.625C74.5899 100.337 73.0404 98.3008 71.1244 96.646L67.665 93.6583C65.3358 91.6467 62.7814 89.9118 60.0528 88.4882L58.0718 87.4546C55.259 85.9871 52.2946 84.8307 49.2312 84.0059V84.0059C44.5594 82.7481 39.711 82.276 34.8843 82.6089L33.8545 82.6799C30.734 82.8951 27.6002 82.8159 24.4946 82.4432L20.5754 81.9729C18.8282 81.7632 17.1094 81.3619 15.45 80.7763V80.7763C12.0725 79.5842 9.00475 77.6508 6.47207 75.1182L6.04142 74.6875C4.71205 73.3581 3.57067 71.8533 2.64897 70.2147L2.46656 69.8904C0.849465 67.0156 -1.3938e-06 63.7727 -1.32171e-06 60.4743L-1.31558e-06 60.1938C-1.26278e-06 57.7778 0.490734 55.387 1.44244 53.1664V53.1664C2.269 51.2377 3.42932 49.47 4.87005 47.9446L5.47632 47.3026Z" fill="#262215" />
               <path d="M67.7017 59.003C73.3567 62.3742 72.7694 66.0582 66.9525 62.9746C65.8272 62.378 64.6233 61.7462 63.3628 61.1227C55.91 57.436 47.3896 57.9399 39.0909 57.4221C33.1886 57.0538 30.0607 55.5081 30.0607 52.4932C30.0607 47.7851 36.7907 44.4178 51.5967 50.2502C58.0981 53.6059 63.6192 56.5692 67.7017 59.003Z" fill="#D9D9D9" />
@@ -118,10 +260,10 @@ const AboutMe = () => {
             {/* Coffee Splash Small */}
             <motion.svg 
               width="80" height="81" viewBox="0 0 80 81" fill="none" xmlns="http://www.w3.org/2000/svg"
-              whileInView={{ opacity: 1, left: '185px', bottom: '-30px', transform: 'rotate(0deg)' }}
-              initial={{ opacity: 0, left: '170px', bottom: '-280px', transform: 'rotate(-80deg)', filter: 'drop-shadow(3px 4px 6px rgba(0, 0, 0, .25))' }}
+              whileInView={{ opacity: 1, x: 0, y: 0, rotate: 0 }}
+              initial={{ opacity: 0, x: -15, y: 250, rotate: -80 }}
               transition={{ duration: 2.6, ease: 'anticipate', delay: -0.10 }}
-              style={{ opacity: 0, position: 'relative', gridArea: '1 / 1', transformOrigin: 'left', marginRight: 'auto' }}
+              style={{ position: 'relative', gridArea: '1 / 1', transformOrigin: 'left', marginRight: 'auto', left: '185px', bottom: '-30px', filter: 'drop-shadow(3px 4px 6px rgba(0, 0, 0, .25))', willChange: 'transform' }}
             >
               <path d="M18.6909 41.019V41.019C21.3763 38.3335 24.3205 35.9199 27.4804 33.8133L28.1129 33.3916L30.5591 31.8349C32.2155 30.7809 33.9594 29.8713 35.7717 29.1162L36.0837 28.9862C37.6466 28.335 39.2616 27.8162 40.9114 27.4355L41.337 27.3373C43.2827 26.8883 45.278 26.6616 47.2748 26.6616V26.6616C48.8517 26.6616 50.4294 26.8035 51.9809 27.0856L52.7865 27.2321C53.982 27.4494 55.1527 27.7863 56.2809 28.2376L56.5222 28.3341C58.2099 29.0092 59.7751 29.9572 61.1552 31.1401L61.2403 31.2131C61.8867 31.7671 62.4856 32.3744 63.0306 33.0284L63.5459 33.6468C64.1488 34.3702 64.6434 35.1773 65.0143 36.0428L65.11 36.2661C65.5659 37.3298 65.801 38.475 65.801 39.6323V39.863C65.801 40.6286 65.6775 41.3893 65.4354 42.1156V42.1156C65.0857 43.1648 64.4965 44.1181 63.7145 44.9001L62.6603 45.9543L61.8305 46.7841C60.9009 47.7137 59.7676 48.4141 58.5204 48.8298V48.8298C57.9914 49.0062 57.4462 49.1298 56.8929 49.199L56.3648 49.265C54.8883 49.4496 53.3918 49.3949 51.9327 49.1031L49.6489 48.6463L49.0426 48.4442C46.7604 47.6835 44.4087 47.15 42.0216 46.8516V46.8516L41.3975 46.7736C39.4326 46.528 37.4414 46.5888 35.4951 46.9537V46.9537C32.7025 47.4773 30.0614 48.616 27.7635 50.2872L27.6436 50.3744C26.7615 51.0159 25.828 51.5834 24.8525 52.0712L21.8566 53.5691C21.2475 53.8737 20.585 54.0572 19.906 54.1094L19.6358 54.1302C17.0694 54.3276 14.7771 52.5322 14.3539 49.9932V49.9932C14.255 49.3993 14.2647 48.7924 14.3828 48.202L14.5426 47.4031C14.9071 45.5808 15.8028 43.9071 17.1169 42.5929L18.6909 41.019Z" fill="#262215" />
               <path d="M41.2152 31.7553C39.9212 32.723 39.5728 35.0089 40.8726 34.0489V34.0489C42.4464 32.8866 45.7413 32.5696 47.6931 32.7034C50.475 32.8942 51.9355 32.7384 51.9355 31.5519C51.9355 30.0006 48.8437 28.2842 43.8595 30.2059C42.5925 30.846 41.7594 31.3484 41.2152 31.7553Z" fill="#D9D9D9" />
@@ -131,10 +273,14 @@ const AboutMe = () => {
             {/* Coffee Mug - Bottom */}
             <motion.svg
               width="318" height="214" viewBox="0 0 318 214" fill="none" xmlns="http://www.w3.org/2000/svg"
-              whileInView={{ opacity: 1, left: '10%', bottom: 0, filter: 'drop-shadow(19px 20px 6px rgba(0, 0, 0, .25))' }}
-              initial={{ opacity: 0, left: '80px', bottom: '-100px', filter: 'drop-shadow(3px 4px 6px rgba(0, 0, 0, .25))' }}
-              transition={{ duration: 1.25, ease: 'backInOut' }}
-              style={{ opacity: 0, gridColumn: 1, gridRow: 2, position: 'relative' }}
+              variants={{
+                hidden  : { ...mugEntrance.hidden, filter: 'drop-shadow(3px 4px 6px rgba(0, 0, 0, .25))' },
+                shown   : { ...mugEntrance.shown, filter: 'drop-shadow(19px 20px 6px rgba(0, 0, 0, .25))' },
+              }}
+              initial='hidden'
+              animate={mugInView ?('shown') :('hidden')}
+              transition={mugTransition}
+              style={{ gridColumn: 1, gridRow: 2, position: 'relative', left: '10%', bottom: 0, willChange: 'transform' }}
             >
               <g clipPath="url(#clip0_289_35)">
                 <path d="M222.98 14.7298L248.106 10.2432L268.744 11.5892L288.934 20.1138L305.984 38.5092L311.816 57.3532L311.816 81.5813L302.843 104.463L282.204 125.551L253.49 136.319L218.942 139.459L220.288 111.193L241.376 109.847L263.36 105.809L280.41 92.3493L287.14 70.3646L282.204 52.4179L268.744 40.7525L248.106 38.5092L222.98 50.1746L222.98 14.7298Z" fill="#F9F7F4" />
@@ -154,8 +300,38 @@ const AboutMe = () => {
                 </clipPath>
               </defs>
             </motion.svg>
+            </Fragment>
 
           </Box>
+        </Box>
+
+        {/* Mug Color Swatches: pick a color, the mug splashes back in wearing it */}
+        <Box role='group' aria-label='Mug color' sx={{ display: 'flex', justifyContent: 'center', flexWrap: 'wrap', gap: '12px', padding: '16px 16px 8px' }}>
+          {mugSwatches.map((color) => {
+            const selected = (mugClickColor ?? mugSwatches[0]) === color;
+            return (
+              <button
+                key           = {color}
+                type          = 'button'
+                aria-label    = {`${colorName(color)} mug`}
+                aria-pressed  = {selected}
+                title         = {colorName(color)}
+                onClick       = {() => splashTo(color, 'swatch')}
+                style={{
+                  width: '30px',
+                  height: '30px',
+                  padding: 0,
+                  borderRadius: '50%',
+                  border: '3px solid #242424',
+                  backgroundColor: color,
+                  boxShadow: selected ?('3px 3px 0 #242424') :('none'),
+                  transform: selected ?('translate(-2px, -2px)') :('none'),
+                  cursor: 'pointer',
+                  transition: 'transform 0.2s, box-shadow 0.2s'
+                }}
+              />
+            );
+          })}
         </Box>
 
       </Box>

@@ -1,508 +1,438 @@
 'use client';
 
+import { ReactNode, useCallback, useEffect, useId, useRef, useState } from 'react';
 import { Box } from '@mui/material';
-import { motion, useAnimate, useScroll, useTransform } from 'motion/react';
-import { AnimationSequence } from '@/types/types';
-import useAnimationSequence from '@/hooks/useAnimationSequence';
-import useRefScrollPercentage from '@/hooks/useRefScrollPercentage';
-import useIsMobile from '@/functions/useIsMobile';
+import { motion, useMotionValueEvent, useScroll, useTransform } from 'motion/react';
+import { TicketTypes } from '@/types/types';
 import TicketContainer from '@/components/elements/TicketContainer/TicketContainer';
-import GitHubIcon from '@mui/icons-material/GitHub';
+import Confetti from '@/components/elements/Confetti/Confetti';
+import LocalOfferRoundedIcon from '@mui/icons-material/LocalOfferRounded';
+import VersionControlTitle from './VersionControlTitle/VersionControlTitle';
 
 
-const DevelopmentVersionControl = () => {
-  const isMobile              = useIsMobile();
-  const [scope, animate]      = useAnimate();
-  const { scrollYProgress }   = useScroll({ target: scope })
-  const scrollPercentage      = useRefScrollPercentage(scope);
-  const mainBranchPath        = useTransform(scrollYProgress, [0, 1], ["0%", "100%"]);
+interface Props{
+  showTitle?: boolean; // ProcessCube shows the title on its last face, then this section continues below it
+}
 
-  // Map Containing Animation Trigger Points
-  const startAnimOn = new Map([
-    // Default Enter of Element
-    ['enter'        ,scrollPercentage > 0],
+interface GraphTicket {
+  num   : number;
+  text  : string;
+}
 
+interface MainCommit {
+  at      : number;
+  side    : 'left' | 'right';
+  ticket  : GraphTicket;
+}
 
-    // Branches
-    ['rightBranch1' ,scrollPercentage > 25],
-    ['leftBranch1'  ,scrollPercentage > 37],
-    ['rightBranch2' ,scrollPercentage > 45],
+interface FeatureBranch {
+  name      : string;
+  color     : string;
+  side      : 'left' | 'right';
+  forkAt    : number;
+  mergeAt   : number;
+  commits   : number[];
+  ticket    : GraphTicket;
+}
 
+// Packages picked up first, committed straight to main
+const mainCommits: MainCommit[] = [
+  { at: 0.04, side: 'left',  ticket: { num: 1, text: 'Drag & Drop Package' } },
+  { at: 0.12, side: 'right', ticket: { num: 2, text: 'Charting Package' } },
+];
 
-    // Tickets
-    ['floatingTicket1'    ,scrollPercentage > 20],
-    ['floatingTicket2'    ,scrollPercentage > 30],
-    ['rightBranch1Ticket' ,scrollPercentage > 40],
-    ['leftBranch1Ticket'  ,scrollPercentage > 58],
-    ['rightBranch2Ticket' ,scrollPercentage > 60],
+// Feature branches: fork off main, collect commits, merge back (their ticket flips to completed on merge)
+const featureBranches: FeatureBranch[] = [
+  { 
+    name: 'feature/fetch-data', 
+    color: '#BF912E', 
+    side: 'right', 
+    forkAt: 0.18, 
+    mergeAt: 0.48, 
+    commits: [0.30, 0.39],       
+    ticket: { num: 3, text: 'Fetch Data From Source' } },
+  { 
+    name: 'feature/dnd-layout', 
+    color: '#00304B', 
+    side: 'left', 
+    forkAt: 0.27, 
+    mergeAt: 0.72, 
+    commits: [0.40, 0.52, 0.62], 
+    ticket: { num: 4, text: 'Build Drag & Drop Layout' } },
+  { 
+    name: 'feature/charts',     
+    color: '#525415', 
+    side: 'right', 
+    forkAt: 0.55, 
+    mergeAt: 0.88, 
+    commits: [0.67, 0.78],      
+    ticket: { num: 5, text: 'Implement Charts in Layout' } 
+  },
+];
 
-    // Dashboard Release
-    ['dashboardRelease'   ,scrollPercentage > 95],
-  ])
+const ink           = '#242424';
+const scrollLength  = 3;     // Section height in screen heights (pinned for scrollLength - 1 of them)
+const drawEnd       = 0.9;   // Share of the section's scroll it takes to draw the whole graph (the rest holds on the Release)
+const graphTop      = 72;    // px: where graph events start (below the NavBar). The main line itself starts at 0 to meet the cube.
+const releaseSpace  = 175;   // px kept at the bottom for the Release card
+const penLine       = 0.45;  // Share of the screen height where the head holds while the section scrolls in (it keeps drawing, no blank gap)
+const ticketGap     = 8;     // px: minimum space between stacked tickets on the same side
+const branchNameSpace = 32;  // px: the branch name tag sitting above a feature ticket (tag height + its 6px offset)
 
-  // Components Animation Sequence
-  const animationSequence: AnimationSequence[] = [
-    // Branches
-    { 'id': 'right-branch-1',
-      'animStartOn': 'rightBranch1',
+// Where the graph finishes drawing in the section's scroll (also used by ProcessCube's auto-play)
+export const versionDrawEnd = drawEnd;
 
-      'initial': { opacity: 0 },
-      'animations': [
-        {
-          animate: { opacity: 1 },
-          transition: { duration: 0.65, ease: 'easeInOut', delay: 0, },
-        },
-      ],
-    },
-    { 'id': 'center-branch-1',
-      'animStartOn': 'enter',
+const DevelopmentVersionControl = ({ showTitle = true }: Props) => {
+  const containerRef  = useRef<HTMLDivElement>(null);
+  const stageRef      = useRef<HTMLDivElement>(null);
+  const [size, setSize] = useState({ width: 0, height: 0 });
+  const clipId        = `vc-reveal-${useId().replace(/:/g, '')}`; // Unique per copy (the page repeats as you scroll)
 
-      'initial': { opacity: 0 },
-      'animations': [
-        {
-          animate: { opacity: 1 },
-          transition: { duration: 0.65, ease: 'easeInOut', delay: 0, },
-        },
-      ],
-    },
-    { 'id': 'left-branch-1',
-      'animStartOn': 'leftBranch1',
+  // 0 to 1 across the pinned section
+  const { scrollYProgress } = useScroll({ target: containerRef, offset: ['start start', 'end end'] });
 
-      'initial': { opacity: 0 },
-      'animations': [
-        {
-          animate: { opacity: 1 },
-          transition: { duration: 0.65, ease: 'easeInOut', delay: 0, },
-        },
-      ],
-    },
-    { 'id': 'right-branch-2',
-      'animStartOn': 'rightBranch2',
+  // 0 to 1 as the section scrolls in from the bottom of the screen (before it pins)
+  const { scrollYProgress: entryProgress } = useScroll({ target: containerRef, offset: ['start end', 'start start'] });
 
-      'initial': { opacity: 0 },
-      'animations': [
-        {
-          animate: { opacity: 1 },
-          transition: { duration: 0.65, ease: 'easeInOut', delay: 0, },
-        },
-      ],
-    },
-    
-    
-    // Tickets
-    { 'id': 'floating-ticket-1',
-      'animStartOn': 'floatingTicket1',
+  // Measure the stage so the graph's geometry fits the screen
+  useEffect(() => {
+    const stage = stageRef.current;
+    if (!stage) return;
+    const observer = new ResizeObserver(() => setSize({ width: stage.clientWidth, height: stage.clientHeight }));
+    observer.observe(stage);
+    return () => observer.disconnect();
+  }, []);
 
-      'initial': { opacity: 0, display: 'none' },
-      'animations': [
-        {
-          animate: { opacity: 1, display: 'block' },
-          transition: { duration: 0.65, ease: 'easeInOut', delay: 0, },
-        },
-      ],
-    },
-    { 'id': 'floating-ticket-2',
-      'animStartOn': 'floatingTicket2',
+  // ---- Geometry ----
+  const mainX     = size.width / 2;
+  const graphEnd  = Math.max(graphTop + 200, size.height - releaseSpace);
+  const mainEnd   = graphEnd + 40;                                                  // Where main meets the Release badge
+  const yAt       = (at: number) => graphTop + at * (graphEnd - graphTop);           // Fraction -> px
+  const lane      = Math.min(150, Math.max(64, size.width * 0.12));                  // Distance from main to a feature lane
+  const laneX     = (side: 'left' | 'right') => mainX + (side === 'right' ? lane : -lane);
 
-      'initial': { opacity: 0, display: 'none' },
-      'animations': [
-        {
-          animate: { opacity: 1, display: 'block' },
-          transition: { duration: 0.65, ease: 'easeInOut', delay: 0, },
-        },
-      ],
-    },
-    { 'id': 'right-branch-1-ticket',
-      'animStartOn': 'rightBranch1Ticket',
+  // The head: how far down the graph is revealed (everything reveals in sync with it)
+  //  - scrolling in: the head holds at the pen line on screen, drawing the graph as it slides up past it
+  //  - pinned: picks up from the pen line & draws the rest down to the Release
+  const penStart  = Math.min(mainEnd, penLine * size.height);
+  const headY     = useTransform(() => {
+    const pinned  = scrollYProgress.get();
+    const entry   = entryProgress.get();   // Both read every time so each stays subscribed
 
-      'initial': { opacity: 0, display: 'none' },
-      'animations': [
-        {
-          animate: { opacity: 1, display: 'block' },
-          transition: { duration: 0.65, ease: 'easeInOut', delay: 0, },
-        },
-      ],
-    },
-    { 'id': 'left-branch-1-ticket',
-      'animStartOn': 'leftBranch1Ticket',
+    if (pinned > 0) return penStart + Math.min(1, pinned / drawEnd) * (mainEnd - penStart);
+    const stageTop = (1 - entry) * size.height;  // Where the stage's top sits on screen
+    return Math.min(penStart, Math.max(0, penStart - stageTop));
+  });
+  const backdropOpacity = useTransform(entryProgress, [0.2, 0.8], [0, 1]);
 
-      'initial': { opacity: 0, display: 'none' },
-      'animations': [
-        {
-          animate: { opacity: 1, display: 'block' },
-          transition: { duration: 0.65, ease: 'easeInOut', delay: 0, },
-        },
-      ],
-    },
-    { 'id': 'right-branch-2-ticket',
-      'animStartOn': 'rightBranch2Ticket',
+  // Re-render only when the head passes a graph event (not on every scroll frame)
+  const fractionOf = (y: number) => (y - graphTop) / (graphEnd - graphTop);
+  const [reached, setReached] = useState(-1);
+  const updateReached = (y: number) => {
+    const fraction = Math.round(fractionOf(y) * 100) / 100;   // 1% steps
+    setReached((prev) => (prev === fraction ?(prev) :(fraction)));
+  };
+  useMotionValueEvent(headY, 'change', updateReached);
+  useEffect(() => { if (size.height) updateReached(headY.get()); }, [size.height]); // eslint-disable-line react-hooks/exhaustive-deps
 
-      'initial': { opacity: 0, display: 'none' },
-      'animations': [
-        {
-          animate: { opacity: 1, display: 'block' },
-          transition: { duration: 0.65, ease: 'easeInOut', delay: 0, },
-        },
-      ],
-    },
+  const isReached     = (at: number) => reached >= at;
+  const releaseShown  = reached >= fractionOf(mainEnd) - 0.005;
 
-    // Dashboard Release
-    { 'id': 'dashboard-release',
-      'animStartOn': 'dashboardRelease',
-
-      'initial': { opacity: 0, top: '-125px', transform:'scale(0.75)' },
-      'animations': [
-        {
-          animate: { opacity: 1, display: 'block', top: '-25px', transform: 'scale(1)' },
-          transition: { duration: 0.75, ease: 'backInOut', delay: 0, },
-        },
-      ],
-    },
+  // ---- Tickets ----
+  const showBranchNames = size.width >= 640; 
+  const tickets: PlacedTicket[] = [
+    ...mainCommits.map((commit) => ({
+      key       : `ticket-${commit.ticket.num}`,
+      side      : commit.side,
+      x         : mainX,
+      anchorY   : yAt(commit.at),
+      topSpace  : 0,
+      shown     : isReached(commit.at),
+      content   : <TicketContainer ticketNum={commit.ticket.num} text={commit.ticket.text} status='completed' size='sm' />,
+    })),
+    ...featureBranches.map((branch) => {
+      const status: TicketTypes = isReached(branch.mergeAt) ?('completed') :('working on it');
+      return {
+        key       : `ticket-${branch.ticket.num}`,
+        side      : branch.side,
+        x         : laneX(branch.side),
+        anchorY   : yAt(branch.forkAt + (branch.mergeAt - branch.forkAt) * 0.42),
+        topSpace  : showBranchNames ?(branchNameSpace) :(0),
+        shown     : isReached(branch.forkAt + 0.06),
+        content   : (
+          <Box sx={{ position: 'relative' }}>
+            {(showBranchNames) && (
+              <span 
+                style={{ 
+                  position: 'absolute', 
+                  bottom: 'calc(100% + 6px)', 
+                  [(branch.side === 'right') ?('left') :('right')]: 0, 
+                  padding: '2px 8px', 
+                  backgroundColor: 'var(--color-cream)', 
+                  border: `2px solid ${ink}`, 
+                  borderRadius: '6px', 
+                  boxShadow: `3px 3px 0 ${branch.color}`, 
+                  fontFamily: 'ui-monospace, SFMono-Regular, Consolas, monospace', 
+                  fontSize: '13px', 
+                  fontWeight: 700, 
+                  color: branch.color, 
+                  whiteSpace: 'nowrap' 
+                }}
+              >
+                {branch.name}
+              </span>
+            )}
+            <TicketContainer ticketNum={branch.ticket.num} text={branch.ticket.text} status={status} size='sm' accent={branch.color} />
+          </Box>
+        ),
+      };
+    }),
   ];
 
-  // Animation Sequence Hook
-  useAnimationSequence(scope, animate, animationSequence, startAnimOn);
+  // Measured ticket heights feed the spread so it knows how much room each one takes
+  const [ticketHeights, setTicketHeights] = useState<Record<string, number>>({});
+  const measureTicket = useCallback((key: string, height: number) => {
+    setTicketHeights((prev) => (prev[key] === height ?(prev) :({ ...prev, [key]: height })));
+  }, []);
+  const ticketY = spreadTickets(tickets, ticketHeights, mainEnd);
 
-  /* Note for future self
-    First array is % of scrollYProgress
-    Second array is value const will be set to based on first array
+  // Confetti each time the Release card springs in
+  const [confettiBurst, setConfettiBurst] = useState(0);
+  useEffect(() => { if (releaseShown) setConfettiBurst((burst) => burst + 1); }, [releaseShown]);
 
-    Paths value (second array) is based on percentage 0-100%
-    Circle(X/Y) value (second array) is based on PX of svg
-  */
-  // Left Branch 1
-  const leftBranch1_Path      = useTransform(scrollYProgress, [0.25, 0.95]        ,[0, 1]);
-  const leftBranch1_CircleX   = useTransform(scrollYProgress, [0.25, 0.40, 0.42]  ,[66, 0, 2]);
-  const leftBranch1_CircleY   = useTransform(scrollYProgress, [0.25, 0.40, 0.6]   ,[14, 130, 320]);
-
-  // Center Branch 1
-  const centerBranch1_Path    = useTransform(scrollYProgress, [0, 1]              ,[0, 1]);
-  const centerBranch1_CircleY = useTransform(scrollYProgress, [0, 1]              ,[0, 877]);
-
-  // Right Branch 1
-  const rightBranch1_Path     = useTransform(scrollYProgress, [0.15, 0.40]        ,[0, 1]);
-  const rightBranch1_CircleX  = useTransform(scrollYProgress, [0.15, 0.25, 1.00]  ,[12, 76, 76]);
-  const rightBranch1_CircleY  = useTransform(scrollYProgress, [0.15, 0.25, 0.29]  ,[14, 84, 136]);
-
-
-  // Right Branch 2
-  const rightBranch2_Path     = useTransform(scrollYProgress, [0.32, 0.85]        ,[0, 1]);
-  const rightBranch2_CircleX  = useTransform(scrollYProgress, [0.32, 0.46, 1.00]  ,[76, 140, 140]);
-  const rightBranch2_CircleY  = useTransform(scrollYProgress, [0.32, 0.46, 0.55]  ,[0, 125, 230]);
-
-  
   return(<>
-    <Box sx={{ display: 'flex', alignItems: 'center', flexDirection: 'column', margin: '0 auto', gap: 'clamp(45px, 10vh, 125px)', paddingBottom: 'calc(2.5vh + 1rem)' }}>
-      <Box ref={scope} sx={{ display: 'flex', flexDirection: 'column', alignItems: 'center', minHeight: '4000px', height: '300vh', gap: 'clamp(45px, 8vh, 125px)'}}>
-        {/* Section Title */}
-        <motion.div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center'}}>
-          <GitHubIcon sx={{ fontSize: 'clamp(175px, 45vw, 300px)', color: '#202328' }} />
+    {(showTitle) && (
+      <Box sx={{ display: 'flex', justifyContent: 'center', paddingBottom: 'clamp(45px, 8vh, 125px)' }}>
+        <VersionControlTitle />
+      </Box>
+    )}
 
-          <h1
-            style={{
-              textAlign: 'center',
-              letterSpacing: '-1px',
-              fontWeight: 'bold',
-              fontSize: 'clamp(48px, 8vw, 60px)',
-            }}
-          >
-            Version Control
-          </h1>
+    <Box ref={containerRef} data-analytics-section='version_control' sx={{ position: 'relative', height: `${scrollLength * 100}vh` }}>
+      <Box ref={stageRef} sx={{ position: 'sticky', top: 0, height: '100dvh', overflowX: 'clip', overflowY: 'visible' }}>{/* Clip sideways only, so the head isn't cut off at the top edge */}
 
-          <h4
-            style={{
-              position: 'relative',
-              top: '-2px',
-              textAlign: 'center',
-              letterSpacing: '2px',
-              fontWeight: 'normal',
-              fontSize: 'clamp(22px, 5vw, 26px)'
-            }}
-          >
-            Git Good
-          </h4>
-        </motion.div>
-
-        {/* Branch & Ticket Structure */}
-        <Box sx={{ position:'relative', display:'flex', height: '100%', transform:'translateX(14%)' }}>
-
-          {/* Left Side Branches */}
-          <Box sx={{ position: 'sticky', top: '10vh', display: 'grid', height: 'min-content', transform:'translateX(15px)'}}>
-            {/* Floating Tickets */}
-            <Box
-              sx={{
-                position: 'absolute',
-                display:'grid',
-                gap:'clamp(10px, 1.5vh, 24px)',
-                width: 'max-content',
-                left: 'clamp(18px, 1.5vw, 75px)',
-                top: '50px',
-                transform: 'translate(calc(-100% - 3.5vw), -50%)',
+        {(size.width > 0) && (<>
+          {/* Supergraphic backdrop: oversized type bleeding off the left edge (wide screens only) */}
+          {(size.width >= 640) && (
+            <motion.p
+              aria-hidden = 'true'
+              style       = {{
+                position: 'absolute', left: 'clamp(-28px, -1.5vw, -8px)', bottom: releaseSpace - 40,
+                writingMode: 'vertical-rl', rotate: 180,
+                fontSize: 'clamp(90px, 15vh, 170px)', fontWeight: 800, letterSpacing: '-4px', lineHeight: 0.85, whiteSpace: 'nowrap',
+                color: 'var(--color-stone)', opacity: backdropOpacity, pointerEvents: 'none', userSelect: 'none'
               }}
             >
-              {/* Floating Ticket 1 */}
-              <motion.div
-                id          = 'floating-ticket-1'
-                initial     = {{ opacity: 0, display: 'none' }}
-                transition  = {{ duration: 0.75, ease: 'backInOut' }}
-              >
-                <TicketContainer
-                  ticketNum = {1}
-                  status    = {'completed'}
-                  text      = {'Drag & Drop Package'}
+              git log --graph
+            </motion.p>
+          )}
+
+          <svg width={size.width} height={size.height} style={{ position: 'absolute', inset: 0, overflow: 'visible' }}>
+            <defs>
+              {/* Everything above the head is revealed; one clip keeps every line perfectly in sync */}
+              <clipPath id={clipId}>
+                <motion.rect x={0} y={0} width={size.width} height={headY} />
+              </clipPath>
+            </defs>
+
+            {/* Lane rails: dashed "graph paper" guides for main & each feature lane, there before anything draws */}
+            <motion.g stroke='var(--color-stone)' strokeWidth={3} strokeDasharray='2 12' strokeLinecap='round' style={{ opacity: backdropOpacity }}>
+              <line x1={mainX} y1={0} x2={mainX} y2={mainEnd} />
+              {(['left', 'right'] as const).map((side) => (
+                <line key={`rail-${side}`} x1={laneX(side)} y1={graphTop} x2={laneX(side)} y2={graphEnd} />
+              ))}
+            </motion.g>
+
+            <g clipPath={`url(#${clipId})`}>
+              {/* Feature branches (behind main) */}
+              {featureBranches.map((branch) => (
+                <path
+                  key             = {branch.name}
+                  d               = {branchPath(mainX, laneX(branch.side), yAt(branch.forkAt), yAt(branch.mergeAt))}
+                  stroke          = {branch.color}
+                  strokeWidth     = {4}
+                  strokeLinecap   = 'round'
+                  fill            = 'none'
                 />
-              </motion.div>
+              ))}
 
-              {/* Floating Ticket 2 */}
-              <motion.div
-                id          = 'floating-ticket-2'
-                initial     = {{ opacity: 0, display: 'none' }}
-                transition  = {{ duration: 0.75, ease: 'backInOut' }}
-              >
-                <TicketContainer
-                  ticketNum = {'2'}
-                  status    = {'completed'}
-                  text      = {'Charting Package'}
-                />
-              </motion.div>
-            </Box>
+              {/* Main */}
+              <line x1={mainX} y1={0} x2={mainX} y2={mainEnd} stroke='black' strokeWidth={5} strokeLinecap='round' />
+            </g>
 
+            {/* Commits on feature branches */}
+            {featureBranches.flatMap((branch) => branch.commits.map((at) => (
+              <CommitDot key={`${branch.name}-${at}`} x={laneX(branch.side)} y={yAt(at)} color={branch.color} shown={isReached(at)} />
+            )))}
 
-            {/* Left Branch 1 Ticket */}
-            <motion.div
-              id          = 'left-branch-1-ticket'
-              initial     = {{ opacity: 0, display: 'none' }}
-              transition  = {{ duration: 0.75, ease: 'backInOut' }}
-              style={{
-                position: 'absolute',
-                width: 'max-content',
-                left: leftBranch1_CircleX,
-                top: leftBranch1_CircleY,
-                transform:'translate(calc(-100% - 3.5vw), -50%)',
-                display:'none'
-              }}
-            >
-              <TicketContainer
-                ticketNum = {'4'}
-                status    = {'completed'}
-                text      = {'Build Drag & Drop Layout'}
-              />
-            </motion.div>
+            {/* Commits on main: the package commits & each merge */}
+            {mainCommits.map((commit) => (
+              <CommitDot key={`main-${commit.at}`} x={mainX} y={yAt(commit.at)} color='black' shown={isReached(commit.at)} />
+            ))}
+            {featureBranches.map((branch) => (
+              <CommitDot key={`merge-${branch.name}`} x={mainX} y={yAt(branch.mergeAt)} color={branch.color} shown={isReached(branch.mergeAt)} merge />
+            ))}
 
-            {/* Left Branch 1 */}
-            <motion.svg 
-              id='left-branch-1'
-              width="77" height="633" viewBox="0 0 77 633" fill="none" xmlns="http://www.w3.org/2000/svg"
-              style={{ overflow: 'initial' }}
-              initial={{ opacity:0 }}
-            >
-              {/* Left Branch Path */}
-              <motion.path
-                d="M75 2.47437L5.01064 115.153C3.04282 118.321 2.00002 121.976 2.00002 125.706L2.00001 530.513C2.00001 534.969 3.48827 539.298 6.22862 542.812L74.9999 631"
-                stroke="#00304B"
-                strokeWidth="4" 
-                strokeLinecap="round"
-                style={{ pathLength: leftBranch1_Path }}
-              />
+            {/* Head */}
+            <motion.circle cx={mainX} cy={headY} r={10.5} stroke='black' strokeWidth={7} fill='#F9F7F4' />
+          </svg>
 
-              {/* Left Branch Circle */}
-              <motion.circle
-                cx={leftBranch1_CircleX}
-                cy={leftBranch1_CircleY}
-                r="10"
-                fill="#F9F7F4"
-                stroke="#00304B"
-                strokeWidth="5"
-              />
-            </motion.svg>
+          {/* Tickets: package tickets beside main, feature tickets beside their branch (spread apart so none overlap) */}
+          {tickets.map((ticket) => (
+            <Tag stageWidth={size.width} key={ticket.key} x={ticket.x} y={ticketY[ticket.key]} side={ticket.side} shown={ticket.shown} onHeight={(height) => measureTicket(ticket.key, height)}>
+              {ticket.content}
+            </Tag>
+          ))}
 
-            {/* Gross */}
-            <span style={{height:'70px'}}/>
-          </Box>
-          
+          {/* Release confetti (bursts from the card's center) */}
+          <Confetti burst={confettiBurst} x={mainX} y={mainEnd + 70} />
 
-          {/* Main Branch */}
-          <Box sx={{ position: 'sticky', top: '0vh', display: 'grid', flexDirection: 'column', height: 'min-content', alignItems:'center', zIndex:1 }}>
-            <motion.svg 
-              id='center-branch-1'
-              width="30" height="877" viewBox="0 0 6 877" fill="none" xmlns="http://www.w3.org/2000/svg"
-              style={{ zIndex: '1', overflow: 'initial' }}
-              initial={{ opacity: 0 }}
-            >
-              <motion.path
-                d="M3 3L2.99996 874" 
-                stroke="black" 
-                strokeWidth="5" 
-                strokeLinecap="round" 
-                style={{ pathLength: centerBranch1_Path }}
-              />
-              <motion.circle
-                cx="3"
-                cy={centerBranch1_CircleY}
-                r="10.5"
-                stroke="black"
-                strokeWidth="7"
-                fill="#F9F7F4" 
-              />
-            </motion.svg>
-
-
-            {/* Branch Circle */}
-            <svg width="30" height="30" viewBox="0 0 30 30" fill="none" xmlns="http://www.w3.org/2000/svg">
-            </svg>
-          </Box>
-
-
-          {/* Right Side Branches */}
-          <Box sx={{ position: 'sticky', top: '8vh', display: 'grid', height:'min-content', transform:'translateX(-15px)' }}>
-
-            {/* Right Branch 1 */}
-            <motion.svg
-              id='right-branch-1'
-              width="77" height="256" viewBox="0 0 77 256" fill="none" xmlns="http://www.w3.org/2000/svg"
-              style={{ zIndex: '1', overflow: 'initial' }}
-              initial={{ opacity:0 }}
-            >
-              {/* Right Branch Path */}
-              <motion.path 
-                d="M2.00024 1.88501L69.6349 74.4956C73.0831 78.1974 75.0003 83.0684 75.0003 88.1274L75.0003 172.422C75.0003 177.726 72.8931 182.813 69.1424 186.564L2.00001 253.706"
-                stroke="#BF912E" 
-                fill="transparent"
-                strokeWidth="4" 
-                strokeLinecap="round"
-                style={{ pathLength: rightBranch1_Path }}
-              />
-
-              {/* Right Branch Circle */}
-              <motion.circle 
-                cx={rightBranch1_CircleX}
-                cy={rightBranch1_CircleY} 
-                r="10" 
-                fill="#F9F7F4" 
-                stroke="#BF912E" 
-                strokeWidth="5" 
-              />
-            </motion.svg>
-            
-            {/* Right Branch 1 Ticket */}
-            <motion.div
-              id          = 'right-branch-1-ticket'
-              initial     = {{ opacity: 0, display: 'none' }}
-              transition  = {{ duration: 0.75, ease: 'backInOut' }}
-              style={{
-                position: 'absolute',
-                width: 'max-content',
-                left: rightBranch1_CircleX,
-                top: rightBranch1_CircleY,
-                transform: (!isMobile)
-                  ? 'translate(calc(0% + 3.5vw), -50%)'
-                  : 'translate(-50%, calc(-135% - 1.5vh))',
-                zIndex:1
-              }}
-            >
-              <TicketContainer
-                ticketNum = {'3'}
-                status    = {'completed'}
-                text      = {'Fetch Data From Source'}
-              />
-            </motion.div>
-
-
-
-            {/* Right Branch 2 */}
-            <Box sx={{ position: 'relative', top: '-120px' }}>
-            <motion.svg
-              id='right-branch-2'
-              width="142" height="457" viewBox="0 0 142 457" fill="none" xmlns="http://www.w3.org/2000/svg"
-              style={{  overflow: 'initial' }}
-              initial={{ opacity: 0 }}
-            >
-              {/* Right Branch Path */}
-              <motion.path
-                d="M74.2612 2L137.612 119.733C139.18 122.646 140 125.902 140 129.21L140 334.415C140 340.475 137.253 346.208 132.529 350.004L2.00002 454.909"
-                stroke="#525415"
-                strokeWidth="4"
-                strokeLinecap="round"
-                style={{ pathLength: rightBranch2_Path }}
-              />
-
-              {/* Right Branch Circle */}
-              <motion.circle
-                cx={rightBranch2_CircleX}
-                cy={rightBranch2_CircleY}
-                r="10"
-                fill="#F9F7F4"
-                stroke="#525415"
-                strokeWidth="5"
-              />
-            </motion.svg>
-
-            {/* Right Branch 2 Ticket */}
-            <motion.div
-              id          = 'right-branch-2-ticket'
-              initial     = {{ opacity: 0, display: 'none' }}
-              transition  = {{ duration: 0.75, ease: 'backInOut' }}
-              style={{
-                position: 'absolute',
-                width: 'max-content',
-                left: rightBranch2_CircleX,
-                top: rightBranch2_CircleY,
-                transform: (!isMobile) 
-                  ? 'translate(calc(0% + 3.5vw), -50%)'
-                  : 'translate(calc(-100% - 3.5vw), -50%)'
-              }}
-            >
-              <TicketContainer
-                ticketNum = {'5'}
-                status    = {'completed'}
-                text      = {'Implement Charts in Layout'}
-              />
-            </motion.div>
-            </Box>
-          </Box>
-
-        </Box>
-
-
-
-        {/* Temp component until dashboard is created */}
-        <motion.div
-          id='dashboard-release'
-          initial={{ opacity: 0, top: '-125px', transform: 'scale(0.75)' }}
-          style={{ position:'relative' }}
-        >
-          <div className='shadow'
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              backgroundColor: '#242424',
-              borderRadius: '12px',
-              // height: '40px',
-              // padding: '0 2.5rem',
-              padding: '0.5rem 4.5rem',
-              width: 'min-content'
-            }}
+          {/* Release */}
+          <motion.div
+            initial     = {false}
+            animate     = {releaseShown ?({ opacity: 1, y: 0, scale: 1 }) :({ opacity: 0, y: -40, scale: 0.75 })}
+            transition  = {{ duration: 0.6, ease: 'backInOut', type: 'spring', bounce: 0.3 }}
+            style       = {{ position: 'absolute', left: mainX, top: mainEnd + 6, x: '-50%' }}
           >
-          <h4
-            style={{
-              margin: 0,
-              padding: 0,
-              color: 'white',
-              fontWeight: 'normal',
-              whiteSpace: 'nowrap',
-              // fontSize: '25px',
-              fontSize: '45px'
-            }}
-          >
-            Release
-          </h4>
-          </div>
-        </motion.div>
+            {/* Styled like the site's cards: cream, ink border, paper backdrop. Reads like a git release tag */}
+            <Box className='paper paper-plum' style={{ width: 'max-content', marginTop: '20px' }}>
+              <Box sx={{ display: 'grid', justifyItems: 'center', gap: '6px', backgroundColor: 'var(--color-cream)', border: `4px solid ${ink}`, borderRadius: '12px', padding: '12px clamp(20px, 4vw, 36px) 14px' }}>
+                <Box sx={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+                  <h2 style={{ margin: 0, fontWeight: 800, letterSpacing: '-1.5px', lineHeight: 1, whiteSpace: 'nowrap', fontSize: 'clamp(30px, 5vw, 42px)', color: ink }}>
+                    Release
+                  </h2>
 
+                  {/* Version tag */}
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', padding: '4px 10px 4px 8px', borderRadius: '20px', backgroundColor: 'var(--color-navy)', color: 'white', fontSize: '14px', fontWeight: 700, letterSpacing: '1px', whiteSpace: 'nowrap' }}>
+                    <LocalOfferRoundedIcon sx={{ fontSize: '15px' }} />
+                    v1.0.0
+                  </span>
+                </Box>
+
+                <p style={{ fontSize: '14px', letterSpacing: '1px', whiteSpace: 'nowrap', color: ink }}>
+                  Shipped to production 🎉
+                </p>
+              </Box>
+            </Box>
+          </motion.div>
+        </>)}
       </Box>
     </Box>
   </>)
 };
 
-export default DevelopmentVersionControl;
 
+// Fork off main with a smooth curve, run down the lane, curve back into main
+const branchPath = (mainX: number, laneX: number, forkY: number, mergeY: number) => {
+  const bend = Math.min(70, (mergeY - forkY) * 0.3);
+  return [
+    `M ${mainX} ${forkY}`,
+    `C ${mainX} ${forkY + bend * 0.6}, ${laneX} ${forkY + bend * 0.4}, ${laneX} ${forkY + bend}`,
+    `L ${laneX} ${mergeY - bend}`,
+    `C ${laneX} ${mergeY - bend * 0.4}, ${mainX} ${mergeY - bend * 0.6}, ${mainX} ${mergeY}`,
+  ].join(' ');
+};
+
+interface PlacedTicket {
+  key       : string;
+  side      : 'left' | 'right';
+  x         : number;
+  anchorY   : number;     // Where it would like to sit (its vertical center)
+  topSpace  : number;     // Extra room it needs above itself (the branch name)
+  shown     : boolean;
+  content   : ReactNode;
+}
+
+// Spread each side's tickets apart so none overlap: push down past the one above,
+// then pull back up if the last one would run into the Release card
+const spreadTickets = (tickets: PlacedTicket[], heights: Record<string, number>, maxBottom: number) => {
+  const placed: Record<string, number> = {};
+  const half = (ticket: PlacedTicket) => (heights[ticket.key] ?? 0) / 2;
+
+  (['left', 'right'] as const).forEach((side) => {
+    const column  = tickets.filter((ticket) => ticket.side === side).sort((a, b) => a.anchorY - b.anchorY);
+    const ys      = column.map((ticket) => ticket.anchorY);
+    const last    = column.length - 1;
+    if (last < 0) return;
+
+    for (let i = 1; i <= last; i++) {
+      const lowestFree = ys[i - 1] + half(column[i - 1]) + ticketGap + column[i].topSpace + half(column[i]);
+      ys[i] = Math.max(ys[i], lowestFree);
+    }
+
+    ys[last] = Math.min(ys[last], maxBottom - half(column[last]));
+    for (let i = last - 1; i >= 0; i--) {
+      const highestFree = ys[i + 1] - half(column[i + 1]) - column[i + 1].topSpace - ticketGap - half(column[i]);
+      ys[i] = Math.min(ys[i], highestFree);
+    }
+
+    column.forEach((ticket, i) => { placed[ticket.key] = ys[i]; });
+  });
+
+  return placed;
+};
+
+interface CommitDotProps{
+  x       : number;
+  y       : number;
+  color   : string;
+  shown   : boolean;
+  merge   ?: boolean;  // Merge commits on main are a little bigger
+}
+
+const CommitDot = ({ x, y, color, shown, merge }: CommitDotProps) => (
+  <motion.circle
+    cx={x} cy={y} r={merge ?(9) :(7)}
+    fill='#F9F7F4' stroke={color} strokeWidth={merge ?(5) :(4)}
+    initial     = {false}
+    animate     = {{ scale: shown ?(1) :(0) }}
+    transition  = {{ type: 'spring', bounce: 0.5, duration: 0.45 }}
+    style       = {{ transformBox: 'fill-box', originX: 0.5, originY: 0.5 }}
+  />
+);
+
+interface TagProps{
+  stageWidth: number;
+  x         : number;
+  y         : number;
+  side      : 'left' | 'right';  // Which side of the point it sits on
+  shown     : boolean;
+  children  : ReactNode;
+  onHeight  ?: (height: number) => void;  // Reports its height whenever it changes
+}
+
+// HTML label pinned beside a point on the graph, sliding in from the graph's side
+const Tag = ({ stageWidth, x, y, side, shown, children, onHeight }: TagProps) => {
+  const ref         = useRef<HTMLDivElement>(null);
+  const onHeightRef = useRef(onHeight);   // Latest callback, without re-creating the observer every render
+  onHeightRef.current = onHeight;
+
+  useEffect(() => {
+    const element = ref.current;
+    if (!element) return;
+    const observer = new ResizeObserver(() => onHeightRef.current?.(element.offsetHeight));
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+
+  return (
+    <div
+      ref   = {ref}
+      style = {{
+        position: 'absolute', left: x, top: y,
+        maxWidth: Math.max(60, (side === 'right') ?(stageWidth - x - 34) :(x - 34)), // Room on its side (text wraps instead of running off screen)
+        transform: (side === 'right') ?('translate(22px, -50%)') :('translate(calc(-100% - 22px), -50%)')
+      }}
+    >
+      <motion.div
+        initial     = {false}
+        animate     = {shown ?({ opacity: 1, x: 0 }) :({ opacity: 0, x: (side === 'right') ?(-16) :(16) })}
+        transition  = {{ duration: 0.45, ease: 'easeOut' }}
+        style       = {{ pointerEvents: shown ?('auto') :('none') }}
+      >
+        {children}
+      </motion.div>
+    </div>
+  );
+};
+
+export default DevelopmentVersionControl;

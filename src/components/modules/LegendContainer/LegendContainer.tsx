@@ -7,18 +7,22 @@ interface Props{
   width?: string;
   children: ReactNode;
   animateBorder?: boolean;
+  paperColor?: string;
+  hideTitle?: boolean;
 }
 
-const LegendContainer = ({ 
-  title, 
-  width='clamp(250px, 85vw, 544px)', 
+const LegendContainer = ({
+  title,
+  width='clamp(250px, 85vw, 544px)',
   children,
-  animateBorder
+  animateBorder,
+  paperColor='paper-olive',
+  hideTitle=false
 }: Props) => {
 
   return (<>
+  <Box className={`paper ${paperColor}`}>
     <Box 
-      className={styles['shadow']} 
       sx={{ 
         backgroundColor:'#F9F7F4',
         border:'4px solid #242424',
@@ -42,7 +46,10 @@ const LegendContainer = ({
           borderRadius:'12px',
           height:'40px',
           padding:'0 2.5rem',
-          width:'min-content'
+          width:'min-content',
+          opacity: hideTitle ?(0) :(1),
+          pointerEvents: hideTitle ?('none') :('auto'),
+          transition:'opacity 0.3s'
         }}
       >
         <h4 
@@ -62,6 +69,7 @@ const LegendContainer = ({
       <Box sx={{ padding:'1.5rem 1rem' }}>
         {children}
       </Box>
+    </Box>
     </Box>
   </>)
 }
